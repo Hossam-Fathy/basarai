@@ -68,6 +68,9 @@ class FakeQuery:
     def __init__(self, owner):
         self._owner = owner
         self._op = None
+        self._filters: list[tuple[str, object]] = []
+        self._upsert_payload = None
+        self._upsert_kwargs = None
 
     def table(self, _name):
         return self
@@ -76,35 +79,65 @@ class FakeQuery:
         self._op = "select"
         return self
 
-    def eq(self, *_args, **_kwargs):
+    def eq(self, column, value):
+        self._filters.append((column, value))
         return self
 
     def upsert(self, json, **kwargs):
         self._op = "upsert"
-        self._owner.upsert_calls.append((json, kwargs))
+        self._upsert_payload = dict(json)
+        self._upsert_kwargs = dict(kwargs)
         return self
 
     def execute(self):
         if self._op == "select":
-            self._owner.select_count += 1
-            data = (
-                self._owner.first_select
-                if self._owner.select_count == 1
-                else self._owner.later_select
-            )
-            return SimpleNamespace(data=data)
+            rows = [dict(row) for row in self._owner.profiles]
+            for column, value in self._filters:
+                rows = [row for row in rows if row.get(column) == value]
+            return SimpleNamespace(data=rows)
+
         if self._op == "upsert":
-            return SimpleNamespace(data=self._owner.upsert_result)
+            if self._owner.before_upsert is not None:
+                self._owner.before_upsert(self._owner)
+
+            payload = dict(self._upsert_payload or {})
+            on_conflict = (self._upsert_kwargs or {}).get("on_conflict")
+            ignore_duplicates = bool((self._upsert_kwargs or {}).get("ignore_duplicates"))
+
+            conflict_idx = None
+            if on_conflict:
+                for idx, row in enumerate(self._owner.profiles):
+                    if (
+                        on_conflict in payload
+                        and on_conflict in row
+                        and row[on_conflict] == payload[on_conflict]
+                    ):
+                        conflict_idx = idx
+                        break
+
+            if conflict_idx is not None:
+                if ignore_duplicates:
+                    return SimpleNamespace(data=[])
+                existing = self._owner.profiles[conflict_idx]
+                updated = dict(existing)
+                updated.update(payload)
+                updated["user_id"] = self._owner.new_user_id
+                self._owner.profiles[conflict_idx] = updated
+                return SimpleNamespace(data=[dict(updated)])
+
+            new_row = dict(payload)
+            new_row.setdefault("user_id", self._owner.new_user_id)
+            self._owner.profiles.append(new_row)
+            return SimpleNamespace(data=[dict(new_row)])
+
         return SimpleNamespace(data=None)
 
 
 class FakeClient:
-    def __init__(self, first_select, later_select=None, upsert_result=None):
-        self.first_select = first_select
-        self.later_select = later_select if later_select is not None else first_select
-        self.upsert_result = upsert_result
-        self.select_count = 0
-        self.upsert_calls = []
+    def __init__(self, profiles=None, new_user_id=PROFILE_ID, before_upsert=None):
+        self.profiles = [dict(row) for row in (profiles or [])]
+        self.new_user_id = new_user_id
+        self.before_upsert = before_upsert
 
     def table(self, name):
         return FakeQuery(self).table(name)
@@ -117,7 +150,7 @@ def _patch_profile(monkeypatch, client: FakeClient):
 def test_valid_token_returns_internal_uuid(monkeypatch, patch_jwks, private_key):
     _patch_profile(
         monkeypatch,
-        FakeClient(first_select=[{"user_id": PROFILE_ID}]),
+        FakeClient(profiles=[{"clerk_user_id": CLERK_SUB, "user_id": PROFILE_ID}]),
     )
     user = _call(make_token(private_key))
     assert user.id == PROFILE_ID
@@ -197,52 +230,42 @@ def test_jwks_unreachable_returns_5xx_not_401(monkeypatch, private_key):
     )
     with pytest.raises(HTTPException) as exc:
         _call(make_token(private_key))
-    assert exc.value.status_code >= 500
-    assert exc.value.status_code != 401
-    assert exc.value.detail["error"]["code"] != "INVALID_TOKEN"
+    assert exc.value.status_code == 503
+    assert exc.value.detail["error"]["code"] == "SERVICE_UNAVAILABLE"
 
 
 def test_profile_hit_returns_uuid(monkeypatch, patch_jwks, private_key):
-    client = FakeClient(first_select=[{"user_id": PROFILE_ID}])
+    client = FakeClient(profiles=[{"clerk_user_id": CLERK_SUB, "user_id": PROFILE_ID}])
     _patch_profile(monkeypatch, client)
     user = _call(make_token(private_key))
     assert user.id == PROFILE_ID
-    assert client.select_count == 1
-    assert client.upsert_calls == []
+    assert client.profiles == [{"clerk_user_id": CLERK_SUB, "user_id": PROFILE_ID}]
 
 
 def test_profile_miss_upserts_then_selects(monkeypatch, patch_jwks, private_key):
-    client = FakeClient(
-        first_select=[],
-        later_select=[{"user_id": PROFILE_ID}],
-        upsert_result=[{"user_id": PROFILE_ID, "clerk_user_id": CLERK_SUB}],
-    )
+    client = FakeClient(profiles=[], new_user_id=PROFILE_ID)
     _patch_profile(monkeypatch, client)
     user = _call(make_token(private_key))
     assert user.id == PROFILE_ID
-    assert client.select_count == 2
-    assert len(client.upsert_calls) == 1
-    payload, kwargs = client.upsert_calls[0]
-    assert payload == {"clerk_user_id": CLERK_SUB}
-    assert kwargs["on_conflict"] == "clerk_user_id"
-    assert kwargs["ignore_duplicates"] is True
+    assert client.profiles == [{"clerk_user_id": CLERK_SUB, "user_id": PROFILE_ID}]
 
 
 def test_profile_duplicate_winner_reselects_existing_row(
     monkeypatch, patch_jwks, private_key
 ):
+    def insert_winner(client: FakeClient):
+        if not client.profiles:
+            client.profiles.append({"clerk_user_id": CLERK_SUB, "user_id": PROFILE_ID})
+
     client = FakeClient(
-        first_select=[],
-        later_select=[{"user_id": PROFILE_ID}],
-        upsert_result=[],
+        profiles=[],
+        new_user_id="99999999-9999-9999-9999-999999999999",
+        before_upsert=insert_winner,
     )
     _patch_profile(monkeypatch, client)
     user = _call(make_token(private_key))
     assert user.id == PROFILE_ID
-    assert client.select_count == 2
-    assert len(client.upsert_calls) == 1
-    _, kwargs = client.upsert_calls[0]
-    assert kwargs["ignore_duplicates"] is True
+    assert client.profiles == [{"clerk_user_id": CLERK_SUB, "user_id": PROFILE_ID}]
 
 
 def test_malformed_token_returns_401_not_500():
